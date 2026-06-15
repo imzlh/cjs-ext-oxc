@@ -1,0 +1,30 @@
+[package]
+name = "cjs-ext-oxc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "oxc-powered TS/JSX transpile + import scan, exposed to CNO (circu.js) as an external native module"
+
+[lib]
+# Compiled to a static archive that native/binding.c links against.
+# oxc therefore never enters the cno core binary.
+crate-type = ["staticlib"]
+name = "cjs_swc_core"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"   # never unwind across the C FFI boundary
+strip = true
+
+[dependencies]
+# !!! oxc's Rust API still shifts between minor versions. Versions are PINNED.
+# If you bump them, fix the few call sites tagged `OXC-API:` in src/lib.rs.
+oxc_allocator   = "=0.30.0"
+oxc_ast         = "=0.30.0"
+oxc_parser      = "=0.30.0"
+oxc_span        = "=0.30.0"
+oxc_codegen     = "=0.30.0"
+oxc_semantic    = "=0.30.0"
+oxc_transformer = "=0.30.0"
