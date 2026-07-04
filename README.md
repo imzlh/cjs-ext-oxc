@@ -1,4 +1,4 @@
-# cjs-ext-swc
+# cjs-ext-oxc
 
 An **external native module** for CNO (your `circu.js` / txiki-style QuickJS +
 libuv runtime) that transpiles **TS / TSX / JS / JSX → JS** and extracts a
@@ -6,20 +6,12 @@ file's **import specifiers** — in one native call. Powered by
 [**oxc**](https://oxc.rs) (“A collection of high-performance JavaScript tools”,
 written in Rust).
 
-> Despite the name (`*-swc`), the engine here is **oxc** — leaner and faster to
-> build than swc. The two integrate the same way; see *Swapping the engine*.
-
 ## Why it's built this way
 
-Your pain with swc-via-WASM was three stacked slowdowns: native Rust → WASM
-bytecode → WAMR **interpreter**, plus a giant AST copy across the boundary. And
-sucrase was slow because it's **JS** running in QuickJS, which has **no JIT**.
-
-The fix is to run the transpiler as **natively-compiled code that never touches
+The goal is to run the transpiler as **natively-compiled code that never touches
 your JS engine**:
 
 - oxc is compiled to machine code, so “QuickJS has no JIT” is irrelevant.
-- No WASM, no interpreter.
 - Only **`{ code, deps }`** crosses the C↔JS boundary — no AST. `deps` is a
   handful of short strings; `code` is the same order of size as the input.
 
@@ -30,21 +22,21 @@ And because you don't want to double your 3 MB core, oxc lives entirely in a
 
 ```
   +-----------------------------+        +--------------------------------+
-  |  cno core (3 MB, unchanged) |        |  swc.so / swc.dll  (this repo) |
+  |  cno core (3 MB, unchanged) |        |  oxc.so / oxc.dll  (this repo) |
   |                             | dlopen |                                |
   |  QuickJS  <--- JS_* symbols-+------->+--- native/binding.c  (C glue)  |
   |  import.meta.register/use   |        |        |  links                 |
   +-----------------------------+        |        v                       |
-                                         |   libcjs_swc_core.a  (Rust/oxc) |
+                                         |   libcjs_oxc_core.a  (Rust/oxc) |
                                          +--------------------------------+
 ```
 
 - **`src/lib.rs`** — Rust `staticlib`. Wraps oxc, exposes a tiny C ABI
-  (`cjs_swc_transpile` / `cjs_swc_result_free`). Knows nothing about QuickJS.
+  (`cjs_oxc_transpile` / `cjs_oxc_result_free`). Knows nothing about QuickJS.
 - **`native/binding.c`** — C glue. Implements the QuickJS functions and exports
   the single `tjs_module_info` symbol cno's loader looks for (via the
   `DEF_MODULE` macro from your `tjs.h`). Links the Rust archive.
-- Final artifact: **`swc.so` / `swc.dll` / `swc.dylib`** — the only file you ship
+- Final artifact: **`oxc.so` / `oxc.dll` / `oxc.dylib`** — the only file you ship
   alongside cno.
 
 ## How cno loads it (the ABI)
@@ -52,20 +44,20 @@ And because you don't want to double your 3 MB core, oxc lives entirely in a
 Your loader (`modules.c` → `tjs__dynmod_load`) `dlopen`s the file, reads
 `tjs_module_info()`, checks `abi_version == 1` and that the declared name
 matches the registered name, then calls `init(ctx, ns)`. This project's
-`DEF_MODULE("swc", cjs_ext_swc_init, true)` satisfies that contract
+`DEF_MODULE("oxc", cjs_ext_oxc_init, true)` satisfies that contract
 (`worker_safe = true` because the transpiler is stateless).
 
 ## Usage (JS)
 
 ```js
 // default build exposes register/use on import.meta
-import.meta.register("swc", "/abs/path/to/swc.so");
-const swc = import.meta.use("swc");
+import.meta.register("oxc", "/abs/path/to/oxc.so");
+const oxc = import.meta.use("oxc");
 
-const { code, deps } = swc.transpile(srcString, { kind: "tsx" });
+const { code, deps } = oxc.transpile(srcString, { kind: "tsx" });
 //   kind: "js" | "jsx" | "ts" | "tsx"  (default "tsx", a superset of all four)
 
-const imports = swc.scanImports(srcString, { kind: "tsx" }); // fast, no codegen
+const imports = oxc.scanImports(srcString, { kind: "tsx" }); // fast, no codegen
 ```
 
 > If your cno is compiled with `CJS__DISABLE_MODULE_USE`, `register`/`use` are
@@ -84,16 +76,14 @@ lets Cargo pull the pinned oxc crates (needs network the first time).
 
 ### Linux / macOS
 ```sh
-export CNO_SRC_DIR=/path/to/cno/src           # contains tjs.h
-export QUICKJS_DIR=/path/to/cno/deps/quickjs  # contains quickjs.h
+export CJS_DIR=/path/to/circu.js   # contains src/tjs.h and deps/quickjs/quickjs.h
 ./build.sh
-# -> build/swc.so  (or build/swc.dylib)
+# -> build/oxc.so  (or build/oxc.dylib)
 ```
 
 ### Windows (MSVC)
 ```powershell
-$env:CNO_SRC_DIR="D:\path\to\cno\src"
-$env:QUICKJS_DIR="D:\path\to\cno\deps\quickjs"
+$env:CJS_DIR="D:\path\to\circu.js"
 $env:CNO_IMPLIB="D:\path\to\cno.lib"   # see "Symbol resolution"
 .\build.ps1
 ```
@@ -130,14 +120,6 @@ versions. If you bump them, the call sites tagged `OXC-API:` in `src/lib.rs` are
 where edits are most likely needed (the `Visit`/`walk` module path, the
 semantic `into_scoping()` shape, and the `Transformer::build_*` signature).
 
-## Swapping the engine (oxc ↔ swc)
-
-The C glue and ABI are engine-agnostic. To use swc instead, keep
-`include/cjs_swc.h` and `native/binding.c` unchanged and reimplement the two
-`#[no_mangle]` functions in `src/lib.rs` with `swc_core`. swc's
-`swc_ecma_dep_graph::analyze_dependencies` is a stable, purpose-built way to get
-the `deps` list if you'd rather not maintain the oxc visitor.
-
 ## Incremental note
 
 Since cno has `mod_fswatch`, a watch-mode bundler can cache parse results and
@@ -149,11 +131,11 @@ the right call.
 ## Layout
 
 ```
-cjs-ext-swc/
+cjs-ext-oxc/
   Cargo.toml            # Rust staticlib, pinned oxc deps
   src/lib.rs            # oxc transpile + dep scan, C ABI + FFI
-  include/cjs_swc.h     # the C ABI contract
-  native/binding.c      # QuickJS glue + DEF_MODULE("swc", ...)
+  include/cjs_oxc.h     # the C ABI contract
+  native/binding.c      # QuickJS glue + DEF_MODULE("oxc", ...)
   CMakeLists.txt        # Corrosion(Rust) + C module, per-OS link rules
   build.sh / build.ps1  # convenience wrappers
   examples/demo.js      # register + use + transpile/scan

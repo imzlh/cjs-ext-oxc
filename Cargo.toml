@@ -9,7 +9,7 @@ description = "oxc-powered TS/JSX transpile + import scan, exposed to CNO (circu
 # Compiled to a static archive that native/binding.c links against.
 # oxc therefore never enters the cno core binary.
 crate-type = ["staticlib"]
-name = "cjs_swc_core"
+name = "cjs_oxc_core"
 
 [profile.release]
 opt-level = 3
@@ -21,10 +21,11 @@ strip = true
 [dependencies]
 # !!! oxc's Rust API still shifts between minor versions. Versions are PINNED.
 # If you bump them, fix the few call sites tagged `OXC-API:` in src/lib.rs.
-oxc_allocator   = "=0.30.0"
-oxc_ast         = "=0.30.0"
-oxc_parser      = "=0.30.0"
-oxc_span        = "=0.30.0"
-oxc_codegen     = "=0.30.0"
-oxc_semantic    = "=0.30.0"
-oxc_transformer = "=0.30.0"
+oxc_allocator   = "=0.138.0"
+oxc_ast         = "=0.138.0"
+oxc_ast_visit   = "=0.138.0"  # OXC-API: Visit/walk moved here out of oxc_ast
+oxc_parser      = "=0.138.0"
+oxc_span        = "=0.138.0"
+oxc_codegen     = "=0.138.0"
+oxc_semantic    = "=0.138.0"
+oxc_transformer = "=0.138.0"

@@ -1,13 +1,13 @@
 // Demo: load the external native module and use it.
 //
 // Run with your cno binary, e.g.:  cno examples/demo.js
-// Adjust the path below to wherever you built the module (swc.so/.dll/.dylib).
+// Adjust the path below to wherever you built the module (oxc.so/.dll/.dylib).
 
 const here = new URL(".", import.meta.url).pathname;
-import.meta.register("swc", here + "../build/swc.so");
+import.meta.register("oxc", here + "../build/oxc.so");
 
-const swc = import.meta.use("swc");
-console.log(swc.version);
+const oxc = import.meta.use("oxc");
+console.log(oxc.version);
 
 const source = `
 import { foo } from "./foo";
@@ -25,10 +25,10 @@ const el = <div className={foo as string}>{bar}</div>;  // JSX + TS cast
 `;
 
 // Full one-shot: transpile TS/JSX -> JS AND get the import list.
-const { code, deps } = swc.transpile(source, { kind: "tsx" });
+const { code, deps } = oxc.transpile(source, { kind: "tsx" });
 console.log("deps:", deps);
 // => ["./foo","./types","./reexport","./legacy","./dynamic","./cjs-dep"]
 console.log("code:\n" + code);
 
 // Fast path: only scan imports (no codegen) — ideal for dependency graphing.
-console.log("scanImports:", swc.scanImports(source, { kind: "tsx" }));
+console.log("scanImports:", oxc.scanImports(source, { kind: "tsx" }));

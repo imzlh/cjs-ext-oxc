@@ -2,12 +2,14 @@
  *
  * Exposes one external native module named "oxc":
  *
- *     oxc.transpile(source, { kind, depsOnly }) -> { code, deps }
+ *     oxc.transpile(source, { kind, depsOnly, filename }) -> { code, deps, sourceMap? }
  *     oxc.scanImports(source, { kind })         -> string[]
  *     oxc.version                               -> string
  *
  * where kind is "js" | "jsx" | "ts" | "tsx" (default "tsx", a superset that
  * parses all four). depsOnly skips codegen for a fast import-only scan.
+ * filename sets the sourcemap "source" entry and lets it double as the
+ * generated file's registered path for `import.meta.use('sourcemap')`.
  *
  * BUILD ABI WARNING: compile this against the SAME quickjs.h and the SAME
  * compile flags as your cno core (especially the JS_NAN_BOXING / pointer
@@ -48,7 +50,7 @@ static JSValue str_or_empty(JSContext *ctx, String s) {
     return JS_NewStringLen(ctx, p, s.len);
 }
 
-/* Consumes `r` (always frees it). want_code=1 -> { code, deps }; else -> deps[]. */
+/* Consumes `r` (always frees it). want_code=1 -> { code, deps, sourceMap }; else -> deps[]. */
 static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code) {
     if (!r) return JS_ThrowOutOfMemory(ctx);
 
@@ -70,6 +72,9 @@ static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code) {
         out = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, out, "code", str_or_empty(ctx, r->code));
         JS_SetPropertyStr(ctx, out, "deps", deps);
+        if (r->source_map.len > 0) {
+            JS_SetPropertyStr(ctx, out, "sourceMap", str_or_empty(ctx, r->source_map));
+        }
     } else {
         out = deps; /* scanImports returns the array directly */
     }
@@ -89,14 +94,22 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
     int kind = kind_from_opts(ctx, opts);
 
     int deps_only = 0;
+    const char *filename = NULL;
+    size_t filename_len = 0;
     if (JS_IsObject(opts)) {
         JSValue d = JS_GetPropertyStr(ctx, opts, "depsOnly");
         deps_only = JS_ToBool(ctx, d) == 1;
         JS_FreeValue(ctx, d);
+
+        JSValue f = JS_GetPropertyStr(ctx, opts, "filename");
+        if (JS_IsString(f)) filename = JS_ToCStringLen(ctx, &filename_len, f);
+        JS_FreeValue(ctx, f);
     }
 
-    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, deps_only ? 1 : 0);
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, deps_only ? 1 : 0,
+                                      (const uint8_t *) filename, filename_len);
     JS_FreeCString(ctx, src);
+    if (filename) JS_FreeCString(ctx, filename);
     return build_result(ctx, r, deps_only ? 0 : 1);
 }
 
@@ -108,7 +121,7 @@ static JSValue js_scan_imports(JSContext *ctx, JSValueConst this_val, int argc, 
     if (!src) return JS_EXCEPTION;
 
     int kind = kind_from_opts(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
-    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1);
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
     JS_FreeCString(ctx, src);
     return build_result(ctx, r, 0);
 }

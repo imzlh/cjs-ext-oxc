@@ -8,10 +8,11 @@
 //! you load with `import.meta.register("oxc", path)`.
 //!
 //! ── API churn warning ───────────────────────────────────────────────────
-//! oxc's API changes between minor releases. Versions are PINNED in Cargo.toml.
-//! The spots most likely to need edits on a version bump are tagged `OXC-API:`.
-//! If you'd rather have a rock-stable dep API, see README "oxc alternative":
-//! oxc_ecma_dep_graph::analyze_dependencies is a purpose-built, stable call.
+//! oxc's API changes between minor releases. Versions are PINNED in Cargo.toml
+//! (currently 0.138.0). The spots most likely to need edits on a version bump
+//! are tagged `OXC-API:`. If you'd rather have a rock-stable dep API, see
+//! README "oxc alternative": oxc_ecma_dep_graph::analyze_dependencies is a
+//! purpose-built, stable call.
 
 use std::os::raw::c_int;
 use std::path::Path;
@@ -19,8 +20,8 @@ use std::{ptr, slice};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
-use oxc_ast::visit::walk;   // OXC-API: in some versions this is `oxc_ast_visit::walk`
-use oxc_ast::Visit;         // OXC-API: ... and `oxc_ast_visit::Visit`
+use oxc_ast_visit::walk;   // OXC-API: split out of oxc_ast into oxc_ast_visit as of 0.6x+
+use oxc_ast_visit::Visit;  // OXC-API: ditto
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -57,6 +58,7 @@ impl OxcString {
 pub struct OXCResult {
     pub ok: c_int,
     pub code: OxcString,
+    pub source_map: OxcString, // JSON sourcemap (v3); empty when unavailable (mode==1, or error)
     pub deps: *mut OxcString,
     pub deps_len: usize,
     pub error: OxcString,
@@ -78,31 +80,125 @@ fn source_type(kind: c_int) -> SourceType {
 //
 // Covers: static `import`, `export ... from`, `export * from`, dynamic
 // `import()`, CommonJS `require("...")`, and TS `import x = require("...")`.
-//
-// NOTE on recursion: in oxc, overriding a `visit_*` method REPLACES the default
-// walk, so each override must call the matching `walk::walk_*` to keep
-// descending. That is what lets us catch dynamic import()/require() nested deep
-// inside function bodies.
 #[derive(Default)]
 struct DepCollector {
     deps: Vec<String>,
 }
 
+fn import_decl_has_runtime_dep(decl: &ImportDeclaration<'_>) -> bool {
+    if decl.import_kind.is_type() {
+        return false;
+    }
+    let Some(specifiers) = &decl.specifiers else {
+        return true;
+    };
+    specifiers.is_empty() || specifiers.iter().any(|specifier| match specifier {
+        ImportDeclarationSpecifier::ImportSpecifier(spec) => spec.import_kind.is_value(),
+        ImportDeclarationSpecifier::ImportDefaultSpecifier(_)
+        | ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => true,
+    })
+}
+
+fn export_named_has_runtime_dep(decl: &ExportNamedDeclaration<'_>) -> bool {
+    if decl.export_kind.is_type() || decl.source.is_none() {
+        return false;
+    }
+    decl.specifiers.is_empty() || decl.specifiers.iter().any(|specifier| specifier.export_kind.is_value())
+}
+
+// ── type-only export placeholder collector ─────────────────────────────────
+#[derive(Default)]
+struct TypeExportCollector {
+    type_names: Vec<String>,
+    value_names: std::collections::HashSet<String>,
+}
+
+impl<'a> Visit<'a> for TypeExportCollector {
+    fn visit_export_named_declaration(&mut self, decl: &ExportNamedDeclaration<'a>) {
+        if let Some(d) = &decl.declaration {
+            match d {
+                Declaration::TSInterfaceDeclaration(iface) => {
+                    self.type_names.push(iface.id.name.to_string());
+                }
+                Declaration::TSTypeAliasDeclaration(alias) => {
+                    self.type_names.push(alias.id.name.to_string());
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        self.value_names.insert(id.name.to_string());
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        self.value_names.insert(id.name.to_string());
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    for decl in &v.declarations {
+                        collect_binding_names(&decl.id, &mut self.value_names);
+                    }
+                }
+                _ => {}
+            }
+        } else if decl.source.is_none() {
+            // `export { Foo, type Bar }` — local re-export, no declaration node.
+            for spec in &decl.specifiers {
+                if spec.export_kind.is_value() {
+                    self.value_names.insert(spec.exported.name().to_string());
+                }
+            }
+        }
+        walk::walk_export_named_declaration(self, decl);
+    }
+}
+
+fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut std::collections::HashSet<String>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            out.insert(id.name.to_string());
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_names(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in arr.elements.iter().flatten() {
+                collect_binding_names(el, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_names(&assign.left, out);
+        }
+    }
+}
+
 impl<'a> Visit<'a> for DepCollector {
     fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
-        self.deps.push(decl.source.value.to_string());
+        if import_decl_has_runtime_dep(decl) {
+            self.deps.push(decl.source.value.to_string());
+        }
         walk::walk_import_declaration(self, decl);
     }
 
     fn visit_export_named_declaration(&mut self, decl: &ExportNamedDeclaration<'a>) {
-        if let Some(src) = &decl.source {
+        if export_named_has_runtime_dep(decl) {
+            let src = decl.source.as_ref().unwrap();
             self.deps.push(src.value.to_string());
         }
         walk::walk_export_named_declaration(self, decl);
     }
 
     fn visit_export_all_declaration(&mut self, decl: &ExportAllDeclaration<'a>) {
-        self.deps.push(decl.source.value.to_string());
+        if decl.export_kind.is_value() {
+            self.deps.push(decl.source.value.to_string());
+        }
         walk::walk_export_all_declaration(self, decl);
     }
 
@@ -125,6 +221,10 @@ impl<'a> Visit<'a> for DepCollector {
     }
 
     fn visit_ts_import_equals_declaration(&mut self, decl: &TSImportEqualsDeclaration<'a>) {
+        if decl.import_kind.is_type() {
+            walk::walk_ts_import_equals_declaration(self, decl);
+            return;
+        }
         if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference {
             self.deps.push(ext.expression.value.to_string());
         }
@@ -138,7 +238,8 @@ fn transpile_impl(
     src: &str,
     kind: c_int,
     mode: c_int,
-) -> Result<(Option<String>, Vec<String>), String> {
+    filename: &str,
+) -> Result<(Option<String>, Option<String>, Vec<String>), String> {
     let allocator = Allocator::default();
     let st = source_type(kind);
 
@@ -149,11 +250,19 @@ fn transpile_impl(
     dc.visit_program(&parsed.program);
     let deps = dc.deps;
 
+    // Collect top-level type-only exports before the TS transform strips
+    // them, so we can stub them back in after codegen (see
+    // TypeExportCollector doc comment above).
+    let mut tec = TypeExportCollector::default();
+    tec.visit_program(&parsed.program);
+
     // For an import scan we tolerate recoverable syntax errors; only a hard
     // (panicked) parse failure is fatal.
     if parsed.panicked {
+        // OXC-API: `ParserReturn::errors` was renamed to `diagnostics`
+        // (type `oxc_diagnostics::Diagnostics`, Derefs to `Vec<OxcDiagnostic>`).
         let msg = parsed
-            .errors
+            .diagnostics
             .iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
@@ -163,7 +272,7 @@ fn transpile_impl(
 
     // Fast path: caller only wants imports — skip transform + codegen.
     if mode == 1 {
-        return Ok((None, deps));
+        return Ok((None, None, deps));
     }
 
     let mut program = parsed.program;
@@ -174,11 +283,41 @@ fn transpile_impl(
     let scoping = semantic.into_scoping(); // OXC-API: older = into_symbol_table_and_scope_tree()
 
     let options = TransformOptions::default(); // OXC-API: set jsx runtime/target here
-    let _ = Transformer::new(&allocator, Path::new("input.tsx"), &options)
+    let ret = Transformer::new(&allocator, Path::new("input.tsx"), &options)
         .build_with_scoping(scoping, &mut program); // OXC-API: older = build_with_symbols_and_scopes(symbols, scopes, &mut program)
 
-    let code = Codegen::new().build(&program).code;
-    Ok((Some(code), deps))
+    // `TransformerReturn::diagnostics` is real now (not just a discardable
+    // return value) — surface transform failures instead of emitting bad code.
+    if ret.diagnostics.has_errors() {
+        let msg = ret
+            .diagnostics
+            .errors()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(msg);
+    }
+
+    let codegen_options = oxc_codegen::CodegenOptions {
+        source_map_path: Some(Path::new(filename).to_path_buf()),
+        ..oxc_codegen::CodegenOptions::default()
+    };
+    let ret = Codegen::new().with_options(codegen_options).with_source_text(src).build(&program);
+    let source_map = ret.map.map(|m| m.to_json_string());
+    let code = append_type_placeholders(ret.code, &tec);
+    Ok((Some(code), source_map, deps))
+}
+
+fn append_type_placeholders(mut code: String, tec: &TypeExportCollector) -> String {
+    for name in &tec.type_names {
+        if tec.value_names.contains(name) {
+            continue; // declaration-merged with a real value elsewhere in the file
+        }
+        code.push_str("\nexport const ");
+        code.push_str(name);
+        code.push_str(" = void 0;");
+    }
+    code
 }
 
 // ── FFI entry points ─────────────────────────────────────────────────────────
@@ -189,6 +328,8 @@ pub extern "C" fn cjs_oxc_transpile(
     src_len: usize,
     kind: c_int,
     mode: c_int,
+    filename: *const u8,
+    filename_len: usize,
 ) -> *mut OXCResult {
     // Belt and suspenders: catch panics even though release builds use panic=abort.
     let res = std::panic::catch_unwind(|| {
@@ -197,12 +338,18 @@ pub extern "C" fn cjs_oxc_transpile(
         }
         let bytes = unsafe { slice::from_raw_parts(src, src_len) };
         let s = std::str::from_utf8(bytes).map_err(|e| format!("source is not UTF-8: {e}"))?;
-        transpile_impl(s, kind, mode)
+        let fname = if filename.is_null() || filename_len == 0 {
+            "input.tsx"
+        } else {
+            let fbytes = unsafe { slice::from_raw_parts(filename, filename_len) };
+            std::str::from_utf8(fbytes).unwrap_or("input.tsx")
+        };
+        transpile_impl(s, kind, mode, fname)
     })
     .unwrap_or_else(|_| Err("panic inside oxc transpile".to_string()));
 
     let boxed = match res {
-        Ok((code, deps)) => {
+        Ok((code, source_map, deps)) => {
             let dep_strs: Vec<OxcString> = deps.into_iter().map(OxcString::from_string).collect();
             let deps_len = dep_strs.len();
             let deps_ptr = if deps_len == 0 {
@@ -213,6 +360,7 @@ pub extern "C" fn cjs_oxc_transpile(
             Box::new(OXCResult {
                 ok: 1,
                 code: code.map(OxcString::from_string).unwrap_or(OxcString::EMPTY),
+                source_map: source_map.map(OxcString::from_string).unwrap_or(OxcString::EMPTY),
                 deps: deps_ptr,
                 deps_len,
                 error: OxcString::EMPTY,
@@ -221,6 +369,7 @@ pub extern "C" fn cjs_oxc_transpile(
         Err(msg) => Box::new(OXCResult {
             ok: 0,
             code: OxcString::EMPTY,
+            source_map: OxcString::EMPTY,
             deps: ptr::null_mut(),
             deps_len: 0,
             error: OxcString::from_string(msg),
@@ -237,6 +386,7 @@ pub extern "C" fn cjs_oxc_result_free(r: *mut OXCResult) {
     unsafe {
         let r = Box::from_raw(r);
         r.code.free();
+        r.source_map.free();
         r.error.free();
         if !r.deps.is_null() && r.deps_len > 0 {
             let slice = slice::from_raw_parts_mut(r.deps, r.deps_len);
@@ -245,5 +395,59 @@ pub extern "C" fn cjs_oxc_result_free(r: *mut OXCResult) {
                 s.free();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression test: a plain (non-`type`) re-export of a type-only
+    // interface must not disappear from the transpiled output — it should
+    // come back as a `const ... = void 0;` stub so importers that forgot
+    // `import type` still resolve, instead of the ESM linker throwing
+    // "Could not find export 'X' in module 'Y'".
+    //
+    // The interface has to be declared locally: OXC can resolve a same-file
+    // `export interface Foo {}` and safely elide any `export { Foo }` that
+    // references it. The bug this guards is the *cross-module* case — e.g.
+    // `import { PeerCertificate } from '../tls'; export { PeerCertificate };`
+    // — where OXC has no way to know PeerCertificate is type-only without
+    // whole-program info, so it keeps the binding, and the placeholder must
+    // exist on the *defining* module's side (this file) to satisfy it.
+    #[test]
+    fn stubs_reexported_type_only_interface() {
+        let src = r#"
+            export interface PeerCertificate { subject: string; }
+        "#;
+        let (code, _map, _deps) = transpile_impl(src, 2, 0, "input.tsx").expect("transpile should succeed");
+        let code = code.expect("codegen output");
+        assert!(code.contains("export const PeerCertificate = void 0;"), "missing stub: {code}");
+        assert!(!code.contains("interface"), "TS interface syntax should be stripped: {code}");
+    }
+
+    // A local value declaration with the same name as an exported type
+    // (TS declaration merging, e.g. `namespace Foo {}` + `interface Foo {}`)
+    // must win — no bogus `const Foo = void 0;` shadowing the real value.
+    #[test]
+    fn skips_placeholder_when_value_with_same_name_exists() {
+        let src = r#"
+            export interface Foo { x: number; }
+            export const Foo = 1;
+        "#;
+        let (code, _map, _deps) = transpile_impl(src, 2, 0, "input.tsx").expect("transpile should succeed");
+        let code = code.expect("codegen output");
+        assert_eq!(code.matches("Foo").count(), 1, "expected exactly one Foo binding: {code}");
+    }
+
+    #[test]
+    fn no_placeholder_for_unexported_type() {
+        let src = r#"
+            interface Internal { x: number; }
+            export const value = 1;
+        "#;
+        let (code, _map, _deps) = transpile_impl(src, 2, 0, "input.tsx").expect("transpile should succeed");
+        let code = code.expect("codegen output");
+        assert!(!code.contains("Internal"), "unexported interface should not get a stub: {code}");
     }
 }

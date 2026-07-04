@@ -22,6 +22,7 @@ typedef struct String {
 typedef struct OXCResult {
     int     ok;        /* 1 = success, 0 = error */
     String  code;      /* transpiled JS (valid when ok==1 && mode==0) */
+    String  source_map;/* JSON sourcemap v3 (valid when ok==1 && mode==0); empty if unavailable */
     String *deps;      /* array of import specifiers (length = deps_len) */
     size_t  deps_len;
     String  error;     /* error message (valid when ok==0) */
@@ -29,9 +30,12 @@ typedef struct OXCResult {
 
 /* kind: 0=js  1=jsx  2=ts  3=tsx
  * mode: 0=transpile + collect deps   1=deps-only (skip transform+codegen)
+ * filename/filename_len: source file path, used as the sourcemap "source"
+ * entry; pass NULL/0 to fall back to a placeholder name.
  * Returns NULL only on allocation failure. */
 OXCResult *cjs_oxc_transpile(const uint8_t *src, size_t src_len,
-                              int kind, int mode);
+                              int kind, int mode,
+                              const uint8_t *filename, size_t filename_len);
 
 void cjs_oxc_result_free(OXCResult *r);
 
