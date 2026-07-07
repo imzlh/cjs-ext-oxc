@@ -30,6 +30,7 @@ typedef struct OXCResult {
 
 /* kind: 0=js  1=jsx  2=ts  3=tsx
  * mode: 0=transpile + collect deps   1=deps-only (skip transform+codegen)
+ *       2=transpile-only (skip dep collection)
  * filename/filename_len: source file path, used as the sourcemap "source"
  * entry; pass NULL/0 to fall back to a placeholder name.
  * Returns NULL only on allocation failure. */

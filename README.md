@@ -1,142 +1,111 @@
-# cjs-ext-oxc
+# ext-oxc
 
-An **external native module** for CNO (your `circu.js` / txiki-style QuickJS +
-libuv runtime) that transpiles **TS / TSX / JS / JSX → JS** and extracts a
-file's **import specifiers** — in one native call. Powered by
-[**oxc**](https://oxc.rs) (“A collection of high-performance JavaScript tools”,
-written in Rust).
+`ext-oxc/` builds the optional native `oxc` module used by CTS for fast
+TypeScript/JSX transform and import scanning.
 
-## Why it's built this way
+The extension is intentionally separate from the core runtime. The final
+artifact is a loadable native library:
 
-The goal is to run the transpiler as **natively-compiled code that never touches
-your JS engine**:
-
-- oxc is compiled to machine code, so “QuickJS has no JIT” is irrelevant.
-- Only **`{ code, deps }`** crosses the C↔JS boundary — no AST. `deps` is a
-  handful of short strings; `code` is the same order of size as the input.
-
-And because you don't want to double your 3 MB core, oxc lives entirely in a
-**separate loadable `.so`/`.dll`** — not linked into `cno`.
+```text
+oxc.so
+oxc.dylib
+oxc.dll
+```
 
 ## Architecture
 
-```
-  +-----------------------------+        +--------------------------------+
-  |  cno core (3 MB, unchanged) |        |  oxc.so / oxc.dll  (this repo) |
-  |                             | dlopen |                                |
-  |  QuickJS  <--- JS_* symbols-+------->+--- native/binding.c  (C glue)  |
-  |  import.meta.register/use   |        |        |  links                 |
-  +-----------------------------+        |        v                       |
-                                         |   libcjs_oxc_core.a  (Rust/oxc) |
-                                         +--------------------------------+
-```
-
-- **`src/lib.rs`** — Rust `staticlib`. Wraps oxc, exposes a tiny C ABI
-  (`cjs_oxc_transpile` / `cjs_oxc_result_free`). Knows nothing about QuickJS.
-- **`native/binding.c`** — C glue. Implements the QuickJS functions and exports
-  the single `tjs_module_info` symbol cno's loader looks for (via the
-  `DEF_MODULE` macro from your `tjs.h`). Links the Rust archive.
-- Final artifact: **`oxc.so` / `oxc.dll` / `oxc.dylib`** — the only file you ship
-  alongside cno.
-
-## How cno loads it (the ABI)
-
-Your loader (`modules.c` → `tjs__dynmod_load`) `dlopen`s the file, reads
-`tjs_module_info()`, checks `abi_version == 1` and that the declared name
-matches the registered name, then calls `init(ctx, ns)`. This project's
-`DEF_MODULE("oxc", cjs_ext_oxc_init, true)` satisfies that contract
-(`worker_safe = true` because the transpiler is stateless).
-
-## Usage (JS)
-
-```js
-// default build exposes register/use on import.meta
-import.meta.register("oxc", "/abs/path/to/oxc.so");
-const oxc = import.meta.use("oxc");
-
-const { code, deps } = oxc.transpile(srcString, { kind: "tsx" });
-//   kind: "js" | "jsx" | "ts" | "tsx"  (default "tsx", a superset of all four)
-
-const imports = oxc.scanImports(srcString, { kind: "tsx" }); // fast, no codegen
+```text
+CTS TypeScript
+  -> cts/src/oxc.ts
+  -> import.meta.register("oxc", path)
+  -> import.meta.use("oxc")
+  -> native/binding.c
+  -> Rust staticlib in src/lib.rs
+  -> pinned OXC crates
 ```
 
-> If your cno is compiled with `CJS__DISABLE_MODULE_USE`, `register`/`use` are
-> instead injected on the global object under the internal symbols
-> `cjs.internal.register` / `cjs.internal.use` — adjust accordingly.
+Files:
 
-What gets detected as a dependency: static `import`, `export … from`,
-`export * from`, dynamic `import()`, CommonJS `require("…")` (so it handles
-UMD/CJS bundles like `typescript.js`), and TS `import x = require("…")`.
+| Path | Role |
+| --- | --- |
+| `src/lib.rs` | Rust implementation and C ABI wrapper |
+| `include/cjs_oxc.h` | C ABI declarations |
+| `native/binding.c` | QuickJS/circu.js module glue |
+| `Cargo.toml` | Pinned OXC crate versions |
+| `CMakeLists.txt` | Native extension build |
+| `build.sh`, `build.ps1` | Convenience build scripts |
+| `examples/` | Small extension usage examples |
 
-## Building
+## Exposed API
 
-Prereqs: a Rust toolchain (`rustup`), CMake ≥ 3.20, and a C compiler. The first
-configure fetches [Corrosion](https://github.com/corrosion-rs/corrosion) and
-lets Cargo pull the pinned oxc crates (needs network the first time).
+The JS-facing module exposes:
 
-### Linux / macOS
+```ts
+transpile(source, options)
+scanImports(source, options)
+```
+
+`transpile()` returns generated JavaScript and dependency information.
+`scanImports()` extracts import/require specifiers without generating code.
+
+Supported source kinds are:
+
+```text
+js, jsx, ts, tsx
+```
+
+## Build
+
+Linux/macOS:
+
 ```sh
-export CJS_DIR=/path/to/circu.js   # contains src/tjs.h and deps/quickjs/quickjs.h
+export CJS_DIR=/absolute/path/to/circu.js
 ./build.sh
-# -> build/oxc.so  (or build/oxc.dylib)
 ```
 
-### Windows (MSVC)
+Windows:
+
 ```powershell
 $env:CJS_DIR="D:\path\to\circu.js"
-$env:CNO_IMPLIB="D:\path\to\cno.lib"   # see "Symbol resolution"
+$env:CNO_IMPLIB="D:\path\to\cno.lib"
 .\build.ps1
 ```
 
-## Symbol resolution (read this — it's the #1 thing that bites)
+The first build may need network access for Cargo dependencies and the CMake
+Rust integration dependency.
 
-The plugin calls `JS_*` functions that live in the **cno executable**. Those
-symbols are intentionally left undefined in the plugin and resolved from the
-host at load time. That only works if the host exports them:
+## Host Symbol Requirements
 
-- **Linux:** build `cno` with `-rdynamic` (CMake: `set_target_properties(cno
-  PROPERTIES ENABLE_EXPORTS ON)` or `-Wl,--export-dynamic`). Otherwise
-  `dlopen` succeeds but `JS_*` resolve to garbage / fail.
-- **macOS:** the plugin links with `-undefined dynamic_lookup` (already set in
-  CMake); the host's symbols are found at load time.
-- **Windows:** a DLL cannot have unresolved imports. You must (a) make cno
-  **export** the QuickJS API (a `.def` file listing `JS_*`, or `__declspec
-  (dllexport)`), which produces an import lib, and (b) point `-DCNO_IMPLIB=` at
-  that `cno.lib`. Statically-linked Rust also needs the usual system libs
-  (`ws2_32`, `bcrypt`, `userenv`, `ntdll`); Corrosion adds these, but if you see
-  unresolved externals, add them to the link.
+The extension calls QuickJS `JS_*` APIs supplied by the host runtime. The host
+must export those symbols.
 
-## ABI matching (the #2 thing that bites)
+Platform notes:
 
-`native/binding.c` includes the host's `quickjs.h`. Compile it with the **same
-QuickJS configuration flags** as your cno core (especially the `JSValue`
-representation — NaN-boxing vs struct). A mismatch corrupts `JSValue` silently.
-Add any such `-D` flags via `target_compile_definitions` in `CMakeLists.txt`.
+- Linux: build the host with exported symbols, for example via CMake
+  `ENABLE_EXPORTS` or linker `-rdynamic`.
+- macOS: unresolved symbols are resolved by the host at load time.
+- Windows: build an import library for the host and pass it as `CNO_IMPLIB`.
 
-## oxc API churn
+The extension must be compiled against the same QuickJS ABI/configuration as
+the host runtime.
 
-oxc's Rust API moves between minor releases. `Cargo.toml` **pins** exact
-versions. If you bump them, the call sites tagged `OXC-API:` in `src/lib.rs` are
-where edits are most likely needed (the `Visit`/`walk` module path, the
-semantic `into_scoping()` shape, and the `Transformer::build_*` signature).
+## CTS Integration
 
-## Incremental note
+CTS tries to load OXC from `cts/src/oxc.ts`. When loading succeeds:
 
-Since cno has `mod_fswatch`, a watch-mode bundler can cache parse results and
-re-scan only changed files. oxc parses fast enough that a full re-scan per
-changed file is already cheap; if you later want true incremental reparsing,
-tree-sitter is the better tool — but for transpile + dep-extraction, oxc here is
-the right call.
+- dependency scanning can use `scanImports()`
+- source transformation can use `transpile()`
+- Sucrase remains the fallback path
 
-## Layout
+Disable OXC with:
 
+```sh
+cno run --no-oxc <file>
+CTS_NO_OXC=true cno run <file>
 ```
-cjs-ext-oxc/
-  Cargo.toml            # Rust staticlib, pinned oxc deps
-  src/lib.rs            # oxc transpile + dep scan, C ABI + FFI
-  include/cjs_oxc.h     # the C ABI contract
-  native/binding.c      # QuickJS glue + DEF_MODULE("oxc", ...)
-  CMakeLists.txt        # Corrosion(Rust) + C module, per-OS link rules
-  build.sh / build.ps1  # convenience wrappers
-  examples/demo.js      # register + use + transpile/scan
-```
+
+## Maintenance Notes
+
+OXC Rust APIs change between releases. Crate versions in `Cargo.toml` are
+pinned. If they are bumped, inspect call sites marked with `OXC-API:` in
+`src/lib.rs`.

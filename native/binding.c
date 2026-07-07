@@ -4,6 +4,8 @@
  *
  *     oxc.transpile(source, { kind, depsOnly, filename }) -> { code, deps, sourceMap? }
  *     oxc.scanImports(source, { kind })         -> string[]
+ *     oxc.transpileFast(source, kind, filename) -> { code, deps, sourceMap? }
+ *     oxc.scanImportsFast(source, kind)         -> string[]
  *     oxc.version                               -> string
  *
  * where kind is "js" | "jsx" | "ts" | "tsx" (default "tsx", a superset that
@@ -45,13 +47,24 @@ static int kind_from_opts(JSContext *ctx, JSValueConst opts) {
     return kind;
 }
 
+static int kind_from_int_arg(JSContext *ctx, JSValueConst value) {
+    int32_t kind = 3; /* tsx */
+    if (!JS_IsNumber(value)) {
+        return 3;
+    }
+    if (JS_ToInt32(ctx, &kind, value)) {
+        return 3;
+    }
+    return (kind >= 0 && kind <= 3) ? kind : 3;
+}
+
 static JSValue str_or_empty(JSContext *ctx, String s) {
     const char *p = s.ptr ? (const char *) s.ptr : "";
     return JS_NewStringLen(ctx, p, s.len);
 }
 
-/* Consumes `r` (always frees it). want_code=1 -> { code, deps, sourceMap }; else -> deps[]. */
-static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code) {
+/* Consumes `r` (always frees it). want_code=1 -> code object; else -> deps[]. */
+static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code, int include_deps) {
     if (!r) return JS_ThrowOutOfMemory(ctx);
 
     if (!r->ok) {
@@ -62,20 +75,25 @@ static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code) {
         return err;
     }
 
-    JSValue deps = JS_NewArray(ctx);
-    for (size_t i = 0; i < r->deps_len; i++) {
-        JS_SetPropertyUint32(ctx, deps, (uint32_t) i, str_or_empty(ctx, r->deps[i]));
-    }
-
     JSValue out;
     if (want_code) {
         out = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, out, "code", str_or_empty(ctx, r->code));
-        JS_SetPropertyStr(ctx, out, "deps", deps);
+        if (include_deps) {
+            JSValue deps = JS_NewArray(ctx);
+            for (size_t i = 0; i < r->deps_len; i++) {
+                JS_SetPropertyUint32(ctx, deps, (uint32_t) i, str_or_empty(ctx, r->deps[i]));
+            }
+            JS_SetPropertyStr(ctx, out, "deps", deps);
+        }
         if (r->source_map.len > 0) {
             JS_SetPropertyStr(ctx, out, "sourceMap", str_or_empty(ctx, r->source_map));
         }
     } else {
+        JSValue deps = JS_NewArray(ctx);
+        for (size_t i = 0; i < r->deps_len; i++) {
+            JS_SetPropertyUint32(ctx, deps, (uint32_t) i, str_or_empty(ctx, r->deps[i]));
+        }
         out = deps; /* scanImports returns the array directly */
     }
 
@@ -110,7 +128,28 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
                                       (const uint8_t *) filename, filename_len);
     JS_FreeCString(ctx, src);
     if (filename) JS_FreeCString(ctx, filename);
-    return build_result(ctx, r, deps_only ? 0 : 1);
+    return build_result(ctx, r, deps_only ? 0 : 1, 1);
+}
+
+static JSValue js_transpile_fast(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "transpileFast(source, kind, filename?) requires source");
+
+    size_t len = 0;
+    const char *src = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!src) return JS_EXCEPTION;
+
+    int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    const char *filename = NULL;
+    size_t filename_len = 0;
+    if (argc > 2 && JS_IsString(argv[2])) {
+        filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+    }
+
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 2,
+                                      (const uint8_t *) filename, filename_len);
+    JS_FreeCString(ctx, src);
+    if (filename) JS_FreeCString(ctx, filename);
+    return build_result(ctx, r, 1, 0);
 }
 
 static JSValue js_scan_imports(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -123,13 +162,28 @@ static JSValue js_scan_imports(JSContext *ctx, JSValueConst this_val, int argc, 
     int kind = kind_from_opts(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
     JS_FreeCString(ctx, src);
-    return build_result(ctx, r, 0);
+    return build_result(ctx, r, 0, 1);
+}
+
+static JSValue js_scan_imports_fast(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "scanImportsFast(source, kind?) requires source");
+
+    size_t len = 0;
+    const char *src = JS_ToCStringLen(ctx, &len, argv[0]);
+    if (!src) return JS_EXCEPTION;
+
+    int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
+    JS_FreeCString(ctx, src);
+    return build_result(ctx, r, 0, 1);
 }
 
 /* Populate the module namespace object. */
 static void cjs_ext_oxc_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyStr(ctx, ns, "transpile", JS_NewCFunction(ctx, js_transpile, "transpile", 2));
     JS_SetPropertyStr(ctx, ns, "scanImports", JS_NewCFunction(ctx, js_scan_imports, "scanImports", 2));
+    JS_SetPropertyStr(ctx, ns, "transpileFast", JS_NewCFunction(ctx, js_transpile_fast, "transpileFast", 3));
+    JS_SetPropertyStr(ctx, ns, "scanImportsFast", JS_NewCFunction(ctx, js_scan_imports_fast, "scanImportsFast", 2));
     JS_SetPropertyStr(ctx, ns, "version", JS_NewString(ctx, "cjs-ext-oxc 0.1.0 (oxc)"));
 }
 

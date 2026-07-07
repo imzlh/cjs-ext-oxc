@@ -245,10 +245,14 @@ fn transpile_impl(
 
     let parsed = Parser::new(&allocator, src, st).parse();
 
-    // Collect deps first (works even on a partially-recovered AST).
-    let mut dc = DepCollector::default();
-    dc.visit_program(&parsed.program);
-    let deps = dc.deps;
+    // Collect deps first when needed (works even on a partially-recovered AST).
+    let deps = if mode == 2 {
+        Vec::new()
+    } else {
+        let mut dc = DepCollector::default();
+        dc.visit_program(&parsed.program);
+        dc.deps
+    };
 
     // Collect top-level type-only exports before the TS transform strips
     // them, so we can stub them back in after codegen (see
@@ -449,5 +453,20 @@ mod tests {
         let (code, _map, _deps) = transpile_impl(src, 2, 0, "input.tsx").expect("transpile should succeed");
         let code = code.expect("codegen output");
         assert!(!code.contains("Internal"), "unexported interface should not get a stub: {code}");
+    }
+
+    #[test]
+    fn transform_only_mode_skips_dependency_collection() {
+        let src = r#"
+            import value from "dep";
+            export const out: number = value;
+        "#;
+        let (_code, _map, deps) = transpile_impl(src, 2, 1, "input.ts").expect("scan should succeed");
+        assert_eq!(deps, vec!["dep"]);
+
+        let (code, _map, deps) = transpile_impl(src, 2, 2, "input.ts").expect("transpile should succeed");
+        let code = code.expect("codegen output");
+        assert!(deps.is_empty(), "transform-only mode should not collect deps: {deps:?}");
+        assert!(code.contains("export const out = value;"), "missing transformed code: {code}");
     }
 }
