@@ -6,6 +6,8 @@
  *     oxc.scanImports(source, { kind })         -> string[]
  *     oxc.transpileFast(source, kind, filename) -> { code, deps, sourceMap? }
  *     oxc.scanImportsFast(source, kind)         -> string[]
+ *     oxc.transpileBytes(bytes, kind, filename) -> { code, deps, sourceMap? }
+ *     oxc.scanImportsBytes(bytes, kind)         -> string[]
  *     oxc.version                               -> string
  *
  * where kind is "js" | "jsx" | "ts" | "tsx" (default "tsx", a superset that
@@ -178,12 +180,70 @@ static JSValue js_scan_imports_fast(JSContext *ctx, JSValueConst this_val, int a
     return build_result(ctx, r, 0, 1);
 }
 
+static uint8_t *get_bytes(JSContext *ctx, JSValueConst value, size_t *len, JSValue *ab_ref) {
+    size_t off = 0;
+    size_t view_len = 0;
+    size_t bytes_per_element = 0;
+    uint8_t *ptr = JS_GetArrayBuffer(ctx, len, value);
+    *ab_ref = JS_UNDEFINED;
+    if (ptr) return ptr;
+
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, value, &off, &view_len, &bytes_per_element);
+    if (JS_IsException(ab)) return NULL;
+    ptr = JS_GetArrayBuffer(ctx, len, ab);
+    if (!ptr) {
+        JS_FreeValue(ctx, ab);
+        return NULL;
+    }
+    *len = view_len;
+    *ab_ref = ab;
+    return ptr + off;
+}
+
+static JSValue js_scan_imports_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "scanImportsBytes(bytes, kind?) requires bytes");
+
+    size_t len = 0;
+    JSValue ab_ref = JS_UNDEFINED;
+    uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
+    if (!src) return JS_ThrowTypeError(ctx, "scanImportsBytes expects ArrayBuffer/TypedArray");
+
+    int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    OXCResult *r = cjs_oxc_transpile(src, len, kind, 1, NULL, 0);
+    JS_FreeValue(ctx, ab_ref);
+    return build_result(ctx, r, 0, 1);
+}
+
+static JSValue js_transpile_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "transpileBytes(bytes, kind, filename?) requires bytes");
+
+    size_t len = 0;
+    JSValue ab_ref = JS_UNDEFINED;
+    uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
+    if (!src) return JS_ThrowTypeError(ctx, "transpileBytes expects ArrayBuffer/TypedArray");
+
+    int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    const char *filename = NULL;
+    size_t filename_len = 0;
+    if (argc > 2 && JS_IsString(argv[2])) {
+        filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+    }
+
+    OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
+                                      (const uint8_t *) filename, filename_len);
+    if (filename) JS_FreeCString(ctx, filename);
+    JS_FreeValue(ctx, ab_ref);
+    return build_result(ctx, r, 1, 0);
+}
+
 /* Populate the module namespace object. */
 static void cjs_ext_oxc_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyStr(ctx, ns, "transpile", JS_NewCFunction(ctx, js_transpile, "transpile", 2));
     JS_SetPropertyStr(ctx, ns, "scanImports", JS_NewCFunction(ctx, js_scan_imports, "scanImports", 2));
     JS_SetPropertyStr(ctx, ns, "transpileFast", JS_NewCFunction(ctx, js_transpile_fast, "transpileFast", 3));
     JS_SetPropertyStr(ctx, ns, "scanImportsFast", JS_NewCFunction(ctx, js_scan_imports_fast, "scanImportsFast", 2));
+    JS_SetPropertyStr(ctx, ns, "transpileBytes", JS_NewCFunction(ctx, js_transpile_bytes, "transpileBytes", 3));
+    JS_SetPropertyStr(ctx, ns, "scanImportsBytes", JS_NewCFunction(ctx, js_scan_imports_bytes, "scanImportsBytes", 2));
     JS_SetPropertyStr(ctx, ns, "version", JS_NewString(ctx, "cjs-ext-oxc 0.1.0 (oxc)"));
 }
 

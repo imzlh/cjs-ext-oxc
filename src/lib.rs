@@ -254,12 +254,6 @@ fn transpile_impl(
         dc.deps
     };
 
-    // Collect top-level type-only exports before the TS transform strips
-    // them, so we can stub them back in after codegen (see
-    // TypeExportCollector doc comment above).
-    let mut tec = TypeExportCollector::default();
-    tec.visit_program(&parsed.program);
-
     // For an import scan we tolerate recoverable syntax errors; only a hard
     // (panicked) parse failure is fatal.
     if parsed.panicked {
@@ -278,6 +272,12 @@ fn transpile_impl(
     if mode == 1 {
         return Ok((None, None, deps));
     }
+
+    // Collect top-level type-only exports before the TS transform strips
+    // them, so we can stub them back in after codegen (see
+    // TypeExportCollector doc comment above).
+    let mut tec = TypeExportCollector::default();
+    tec.visit_program(&parsed.program);
 
     let mut program = parsed.program;
 
