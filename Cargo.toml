@@ -12,7 +12,7 @@ crate-type = ["staticlib"]
 name = "cjs_oxc_core"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"   # never unwind across the C FFI boundary

@@ -42,9 +42,11 @@ add_library(cjs_ext_oxc MODULE native/binding.c)
 target_include_directories(cjs_ext_oxc PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CJS_SRC_DIR}"
-  "${CJS_QUICKJS_DIR}")
+  "${CJS_QUICKJS_DIR}"
+  "${CJS_DIR}/deps/libuv/include")
 target_link_libraries(cjs_ext_oxc PRIVATE cjs_oxc_core)
 set_target_properties(cjs_ext_oxc PROPERTIES PREFIX "" OUTPUT_NAME "oxc")
+target_compile_options(cjs_ext_oxc PRIVATE -Os -ffunction-sections -fdata-sections)
 
 # IMPORTANT: this module compiles against the host's quickjs.h. Pass the SAME
 # QuickJS config flags your cno build uses (uncomment/adjust as needed):
@@ -66,7 +68,7 @@ elseif(WIN32)
   endif()
   target_link_libraries(cjs_ext_oxc PRIVATE "${CNO_IMPLIB}")
 else() # Linux / other ELF
-  target_link_options(cjs_ext_oxc PRIVATE -Wl,--allow-shlib-undefined)
+  target_link_options(cjs_ext_oxc PRIVATE -Wl,--allow-shlib-undefined,--gc-sections,-s)
   # Reminder: build cno itself with -rdynamic (ENABLE_EXPORTS) so JS_* are
   # visible to dlopen'd plugins.
 endif()
