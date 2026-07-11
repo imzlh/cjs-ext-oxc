@@ -65,6 +65,34 @@ static JSValue str_or_empty(JSContext *ctx, String s) {
     return JS_NewStringLen(ctx, p, s.len);
 }
 
+static JSValue shared_bytes_copy(JSContext *ctx, String s) {
+    if (s.len >= INT32_MAX) return JS_ThrowRangeError(ctx, "output too large");
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue ctor = JS_GetPropertyStr(ctx, global, "SharedArrayBuffer");
+    JS_FreeValue(ctx, global);
+    if (JS_IsException(ctor)) return ctor;
+
+    JSValue length = JS_NewInt64(ctx, (int64_t) s.len + 1);
+    JSValue buffer = JS_CallConstructor(ctx, ctor, 1, &length);
+    JS_FreeValue(ctx, ctor);
+    if (JS_IsException(buffer)) return buffer;
+
+    size_t buffer_len = 0;
+    uint8_t *data = JS_GetArrayBuffer(ctx, &buffer_len, buffer);
+    if (!data || buffer_len != s.len + 1) {
+        JS_FreeValue(ctx, buffer);
+        return JS_EXCEPTION;
+    }
+    if (s.len) memcpy(data, s.ptr, s.len);
+    data[s.len] = 0;
+
+    JSValue args[] = { buffer, JS_NewInt64(ctx, 0), JS_NewInt64(ctx, s.len) };
+    JSValue bytes = JS_NewTypedArray(ctx, 3, args, JS_TYPED_ARRAY_UINT8);
+    JS_FreeValue(ctx, buffer);
+    return bytes;
+}
+
 /* Consumes `r` (always frees it). want_code=1 -> code object; else -> deps[]. */
 static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code, int include_deps) {
     if (!r) return JS_ThrowOutOfMemory(ctx);
@@ -236,6 +264,45 @@ static JSValue js_transpile_bytes(JSContext *ctx, JSValueConst this_val, int arg
     return build_result(ctx, r, 1, 0);
 }
 
+static JSValue js_transpile_shared_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    if (argc < 1) return JS_ThrowTypeError(ctx, "transpileSharedBytes(bytes, kind, filename?) requires bytes");
+
+    size_t len = 0;
+    JSValue ab_ref = JS_UNDEFINED;
+    uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
+    if (!src) return JS_ThrowTypeError(ctx, "transpileSharedBytes expects ArrayBuffer/TypedArray");
+
+    int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    const char *filename = NULL;
+    size_t filename_len = 0;
+    if (argc > 2 && JS_IsString(argv[2])) {
+        filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+    }
+
+    OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
+                                      (const uint8_t *) filename, filename_len);
+    if (filename) JS_FreeCString(ctx, filename);
+    JS_FreeValue(ctx, ab_ref);
+    if (!r || !r->ok) return build_result(ctx, r, 1, 0);
+
+    JSValue out = JS_NewObject(ctx);
+    if (JS_IsException(out)) goto fail;
+    JSValue code = shared_bytes_copy(ctx, r->code);
+    if (JS_IsException(code)) goto fail;
+    if (JS_SetPropertyStr(ctx, out, "code", code) < 0) goto fail;
+    if (r->source_map.len > 0) {
+        JSValue source_map = shared_bytes_copy(ctx, r->source_map);
+        if (JS_IsException(source_map)) goto fail;
+        if (JS_SetPropertyStr(ctx, out, "sourceMap", source_map) < 0) goto fail;
+    }
+    cjs_oxc_result_free(r);
+    return out;
+fail:
+    JS_FreeValue(ctx, out);
+    cjs_oxc_result_free(r);
+    return JS_EXCEPTION;
+}
+
 /* Populate the module namespace object. */
 static void cjs_ext_oxc_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyStr(ctx, ns, "transpile", JS_NewCFunction(ctx, js_transpile, "transpile", 2));
@@ -243,6 +310,7 @@ static void cjs_ext_oxc_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyStr(ctx, ns, "transpileFast", JS_NewCFunction(ctx, js_transpile_fast, "transpileFast", 3));
     JS_SetPropertyStr(ctx, ns, "scanImportsFast", JS_NewCFunction(ctx, js_scan_imports_fast, "scanImportsFast", 2));
     JS_SetPropertyStr(ctx, ns, "transpileBytes", JS_NewCFunction(ctx, js_transpile_bytes, "transpileBytes", 3));
+    JS_SetPropertyStr(ctx, ns, "transpileSharedBytes", JS_NewCFunction(ctx, js_transpile_shared_bytes, "transpileSharedBytes", 3));
     JS_SetPropertyStr(ctx, ns, "scanImportsBytes", JS_NewCFunction(ctx, js_scan_imports_bytes, "scanImportsBytes", 2));
     JS_SetPropertyStr(ctx, ns, "version", JS_NewString(ctx, "cjs-ext-oxc 0.1.0 (oxc)"));
 }

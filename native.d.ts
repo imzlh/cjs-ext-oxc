@@ -29,6 +29,12 @@ declare namespace CModuleExternalOxc {
         sourceMap?: string;
     }
 
+    /** Transpiled output in SharedArrayBuffer-backed UTF-8 views. */
+    interface SharedBytesResult {
+        code: Uint8Array;
+        sourceMap?: Uint8Array;
+    }
+
     /* ── Native API ────────────────────────────────────────────────── */
 
     /**
@@ -83,6 +89,12 @@ declare namespace CModuleExternalOxc {
      * @returns        Transpiled code and optional source map.
      */
     function transpileBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: Kind, filename?: string): TranspileResult;
+
+    /**
+     * Transpile directly into SharedArrayBuffer-backed views for worker IPC.
+     * This avoids creating large intermediate JavaScript strings.
+     */
+    function transpileSharedBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: Kind, filename?: string): SharedBytesResult;
 
     /**
      * Collect imports from a byte buffer with explicit kind.
