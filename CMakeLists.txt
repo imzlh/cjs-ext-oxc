@@ -4,6 +4,28 @@ project(cjs_ext_oxc C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+# Corrosion cannot infer a Rust target triple for generic Linux cross toolchains.
+# If it falls back to the host triple, it still forwards CMAKE_C_COMPILER as that
+# host target's linker; an ARM compiler is then asked to accept host flags such
+# as -m64.  GCC's configured target is the Rust triple we need in this case.
+# An explicit -DRust_CARGO_TARGET=... always takes precedence.
+if(CMAKE_CROSSCOMPILING AND NOT DEFINED Rust_CARGO_TARGET)
+  execute_process(
+    COMMAND "${CMAKE_C_COMPILER}" -dumpmachine
+    OUTPUT_VARIABLE _CJS_RUST_CARGO_TARGET
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _CJS_RUST_CARGO_TARGET_RESULT)
+  if(_CJS_RUST_CARGO_TARGET_RESULT EQUAL 0 AND _CJS_RUST_CARGO_TARGET)
+    set(Rust_CARGO_TARGET "${_CJS_RUST_CARGO_TARGET}" CACHE STRING
+        "Rust target triple used for cross-compiling")
+    message(STATUS "Rust cross target inferred from C compiler: ${Rust_CARGO_TARGET}")
+  else()
+    message(FATAL_ERROR
+      "Unable to infer a Rust target from ${CMAKE_C_COMPILER}; "
+      "set -DRust_CARGO_TARGET=<target-triple> explicitly.")
+  endif()
+endif()
+
 # ---------------------------------------------------------------------------
 # Path to the circu.js checkout root (the dir that contains src/ and
 # deps/quickjs/). tjs.h and quickjs.h locations are derived from it, not

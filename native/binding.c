@@ -65,17 +65,21 @@ static JSValue str_or_empty(JSContext *ctx, String s) {
     return JS_NewStringLen(ctx, p, s.len);
 }
 
+/* ArrayBuffer-backed bytes (+ trailing NUL). Prefer ArrayBuffer over SAB:
+ * long multi-file runs hit "ArrayBuffer object expected" when SAB +
+ * JS_GetArrayBuffer was used to build the Uint8Array view. */
 static JSValue shared_bytes_copy(JSContext *ctx, String s) {
     if (s.len >= INT32_MAX) return JS_ThrowRangeError(ctx, "output too large");
 
     JSValue global = JS_GetGlobalObject(ctx);
-    JSValue ctor = JS_GetPropertyStr(ctx, global, "SharedArrayBuffer");
+    JSValue ctor = JS_GetPropertyStr(ctx, global, "ArrayBuffer");
     JS_FreeValue(ctx, global);
     if (JS_IsException(ctor)) return ctor;
 
     JSValue length = JS_NewInt64(ctx, (int64_t) s.len + 1);
     JSValue buffer = JS_CallConstructor(ctx, ctor, 1, &length);
     JS_FreeValue(ctx, ctor);
+    JS_FreeValue(ctx, length);
     if (JS_IsException(buffer)) return buffer;
 
     size_t buffer_len = 0;
@@ -212,9 +216,14 @@ static uint8_t *get_bytes(JSContext *ctx, JSValueConst value, size_t *len, JSVal
     size_t off = 0;
     size_t view_len = 0;
     size_t bytes_per_element = 0;
-    uint8_t *ptr = JS_GetArrayBuffer(ctx, len, value);
     *ab_ref = JS_UNDEFINED;
+    uint8_t *ptr = JS_GetArrayBuffer(ctx, len, value);
     if (ptr) return ptr;
+    // TypedArray path: clear the "ArrayBuffer object expected" from the cast above.
+    {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+    }
 
     JSValue ab = JS_GetTypedArrayBuffer(ctx, value, &off, &view_len, &bytes_per_element);
     if (JS_IsException(ab)) return NULL;
