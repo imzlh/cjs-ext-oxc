@@ -1,4 +1,5 @@
 /build/
+/build-portable/
 /target/
 Cargo.lock
 *.so

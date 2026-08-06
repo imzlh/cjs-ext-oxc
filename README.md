@@ -29,7 +29,7 @@ Files:
 | Path | Role |
 | --- | --- |
 | `src/lib.rs` | Rust implementation and C ABI wrapper |
-| `include/cjs_oxc.h` | C ABI declarations |
+| `native/header.h` | C ABI declarations for the Rust staticlib |
 | `native/binding.c` | QuickJS/circu.js module glue |
 | `Cargo.toml` | Pinned OXC crate versions |
 | `CMakeLists.txt` | Native extension build |
@@ -67,12 +67,14 @@ Windows:
 
 ```powershell
 $env:CJS_DIR="D:\path\to\circu.js"
-$env:CNO_IMPLIB="D:\path\to\cno.lib"
+# JS_* lives in qjs.dll, so link ITS import library — not cjs.lib.
+$env:CNO_IMPLIB="D:\path\to\build\circu.js\deps\quickjs\qjs.lib"
 .\build.ps1
 ```
 
 The first build may need network access for Cargo dependencies and the CMake
-Rust integration dependency.
+Rust integration dependency. It also needs a Rust toolchain (`cargo` on PATH);
+the top-level `build.ps1`/`build.sh` skip this extension when cargo is absent.
 
 ## Host Symbol Requirements
 
@@ -84,7 +86,20 @@ Platform notes:
 - Linux: build the host with exported symbols, for example via CMake
   `ENABLE_EXPORTS` or linker `-rdynamic`.
 - macOS: unresolved symbols are resolved by the host at load time.
-- Windows: build an import library for the host and pass it as `CNO_IMPLIB`.
+- Windows: pass the QuickJS import library as `CNO_IMPLIB`. circu.js forces
+  `BUILD_SHARED_LIBS=ON` for QuickJS on Windows, so the `JS_*` API lives in
+  `qjs.dll` and the library to link is
+  `<build>/circu.js/deps/quickjs/qjs.lib`. `cjs.lib` is the wrong file — it
+  exports the `TJS_*` host API and **zero** `JS_*` symbols, so the link fails
+  with unresolved externals. Also compile with `-DUSING_QJS_SHARED` to match
+  the host, which marks the `JS_*` prototypes `__declspec(dllimport)`.
+
+Build type on Windows: the extension should be built **Release even when the
+host is a Debug build**. The Rust staticlib is always linked against the
+release dynamic CRT and it is linked *into* this DLL, so forcing Debug mixes
+two CRTs inside one module. Nothing is allocated on one side of the host
+boundary and freed on the other (`JS_*` memory is freed inside `qjs.dll`, Rust
+memory via `cjs_oxc_result_free`), so one clean CRT per module is correct.
 
 The extension must be compiled against the same QuickJS ABI/configuration as
 the host runtime.
