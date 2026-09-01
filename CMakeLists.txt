@@ -68,7 +68,14 @@ target_include_directories(cjs_ext_oxc PRIVATE
   "${CJS_DIR}/deps/libuv/include")
 target_link_libraries(cjs_ext_oxc PRIVATE cjs_oxc_core)
 set_target_properties(cjs_ext_oxc PROPERTIES PREFIX "" OUTPUT_NAME "oxc")
-target_compile_options(cjs_ext_oxc PRIVATE -Os -ffunction-sections -fdata-sections)
+if(MSVC)
+  target_compile_options(cjs_ext_oxc PRIVATE /O1)
+  # qjs.dll owns the QuickJS API in Windows builds. Match the declarations in
+  # the host's quickjs.h so calls are emitted through its import library.
+  target_compile_definitions(cjs_ext_oxc PRIVATE USING_QJS_SHARED)
+else()
+  target_compile_options(cjs_ext_oxc PRIVATE -Os -ffunction-sections -fdata-sections)
+endif()
 
 # IMPORTANT: this module compiles against the host's quickjs.h. Pass the SAME
 # QuickJS config flags your cno build uses (uncomment/adjust as needed):

@@ -47,7 +47,7 @@ impl OxcString {
     }
 
     unsafe fn free(self) {
-        if !self.ptr.is_null() && self.len > 0 {
+        if !self.ptr.is_null() {
             let slice = slice::from_raw_parts_mut(self.ptr as *mut u8, self.len);
             drop(Box::from_raw(slice as *mut [u8]));
         }

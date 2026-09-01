@@ -24,6 +24,8 @@
  * -rdynamic; macOS: -undefined dynamic_lookup here; Windows: link cno.lib).
  * See README.
  */
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "tjs.h"        /* DEF_MODULE, TJSModuleInfo, JSContext, JSValue, JS_* (pulls quickjs.h) */
@@ -34,15 +36,18 @@ static int kind_from_opts(JSContext *ctx, JSValueConst opts) {
     int kind = 3; /* tsx */
     if (JS_IsObject(opts)) {
         JSValue k = JS_GetPropertyStr(ctx, opts, "kind");
+        if (JS_IsException(k)) return -1;
         if (JS_IsString(k)) {
             const char *s = JS_ToCString(ctx, k);
-            if (s) {
-                if (!strcmp(s, "js")) kind = 0;
-                else if (!strcmp(s, "jsx")) kind = 1;
-                else if (!strcmp(s, "ts")) kind = 2;
-                else if (!strcmp(s, "tsx")) kind = 3;
-                JS_FreeCString(ctx, s);
+            if (!s) {
+                JS_FreeValue(ctx, k);
+                return -1;
             }
+            if (!strcmp(s, "js")) kind = 0;
+            else if (!strcmp(s, "jsx")) kind = 1;
+            else if (!strcmp(s, "ts")) kind = 2;
+            else if (!strcmp(s, "tsx")) kind = 3;
+            JS_FreeCString(ctx, s);
         }
         JS_FreeValue(ctx, k);
     }
@@ -55,7 +60,7 @@ static int kind_from_int_arg(JSContext *ctx, JSValueConst value) {
         return 3;
     }
     if (JS_ToInt32(ctx, &kind, value)) {
-        return 3;
+        return -1;
     }
     return (kind >= 0 && kind <= 3) ? kind : 3;
 }
@@ -77,6 +82,10 @@ static JSValue shared_bytes_copy(JSContext *ctx, String s) {
     if (JS_IsException(ctor)) return ctor;
 
     JSValue length = JS_NewInt64(ctx, (int64_t) s.len + 1);
+    if (JS_IsException(length)) {
+        JS_FreeValue(ctx, ctor);
+        return length;
+    }
     JSValue buffer = JS_CallConstructor(ctx, ctor, 1, &length);
     JS_FreeValue(ctx, ctor);
     JS_FreeValue(ctx, length);
@@ -91,8 +100,19 @@ static JSValue shared_bytes_copy(JSContext *ctx, String s) {
     if (s.len) memcpy(data, s.ptr, s.len);
     data[s.len] = 0;
 
-    JSValue args[] = { buffer, JS_NewInt64(ctx, 0), JS_NewInt64(ctx, s.len) };
+    JSValue offset = JS_NewInt64(ctx, 0);
+    JSValue view_len = JS_NewInt64(ctx, (int64_t)s.len);
+    if (JS_IsException(offset) || JS_IsException(view_len)) {
+        JS_FreeValue(ctx, offset);
+        JS_FreeValue(ctx, view_len);
+        JS_FreeValue(ctx, buffer);
+        return JS_EXCEPTION;
+    }
+    JSValue args[] = { buffer, offset, view_len };
     JSValue bytes = JS_NewTypedArray(ctx, 3, args, JS_TYPED_ARRAY_UINT8);
+    /* JS_NewTypedArray borrows its arguments; release all temporary values. */
+    JS_FreeValue(ctx, offset);
+    JS_FreeValue(ctx, view_len);
     JS_FreeValue(ctx, buffer);
     return bytes;
 }
@@ -109,30 +129,54 @@ static JSValue build_result(JSContext *ctx, OXCResult *r, int want_code, int inc
         return err;
     }
 
-    JSValue out;
+    if (r->deps_len > UINT32_MAX) {
+        cjs_oxc_result_free(r);
+        return JS_ThrowRangeError(ctx, "too many dependencies");
+    }
+
+    JSValue out = JS_UNDEFINED;
     if (want_code) {
         out = JS_NewObject(ctx);
-        JS_SetPropertyStr(ctx, out, "code", str_or_empty(ctx, r->code));
+        if (JS_IsException(out)) goto fail;
+        JSValue code = str_or_empty(ctx, r->code);
+        if (JS_IsException(code) || JS_SetPropertyStr(ctx, out, "code", code) < 0)
+            goto fail;
         if (include_deps) {
             JSValue deps = JS_NewArray(ctx);
+            if (JS_IsException(deps)) goto fail;
             for (size_t i = 0; i < r->deps_len; i++) {
-                JS_SetPropertyUint32(ctx, deps, (uint32_t) i, str_or_empty(ctx, r->deps[i]));
+                JSValue dep = str_or_empty(ctx, r->deps[i]);
+                if (JS_IsException(dep) ||
+                    JS_SetPropertyUint32(ctx, deps, (uint32_t) i, dep) < 0)
+                    goto fail;
             }
-            JS_SetPropertyStr(ctx, out, "deps", deps);
+            if (JS_SetPropertyStr(ctx, out, "deps", deps) < 0) goto fail;
         }
         if (r->source_map.len > 0) {
-            JS_SetPropertyStr(ctx, out, "sourceMap", str_or_empty(ctx, r->source_map));
+            JSValue source_map = str_or_empty(ctx, r->source_map);
+            if (JS_IsException(source_map) ||
+                JS_SetPropertyStr(ctx, out, "sourceMap", source_map) < 0)
+                goto fail;
         }
     } else {
         JSValue deps = JS_NewArray(ctx);
+        if (JS_IsException(deps)) goto fail;
         for (size_t i = 0; i < r->deps_len; i++) {
-            JS_SetPropertyUint32(ctx, deps, (uint32_t) i, str_or_empty(ctx, r->deps[i]));
+            JSValue dep = str_or_empty(ctx, r->deps[i]);
+            if (JS_IsException(dep) ||
+                JS_SetPropertyUint32(ctx, deps, (uint32_t) i, dep) < 0)
+                goto fail;
         }
         out = deps; /* scanImports returns the array directly */
     }
 
     cjs_oxc_result_free(r);
     return out;
+
+fail:
+    JS_FreeValue(ctx, out);
+    cjs_oxc_result_free(r);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -144,17 +188,40 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
 
     JSValueConst opts = argc > 1 ? argv[1] : JS_UNDEFINED;
     int kind = kind_from_opts(ctx, opts);
+    if (kind < 0) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
 
     int deps_only = 0;
     const char *filename = NULL;
     size_t filename_len = 0;
     if (JS_IsObject(opts)) {
         JSValue d = JS_GetPropertyStr(ctx, opts, "depsOnly");
-        deps_only = JS_ToBool(ctx, d) == 1;
+        if (JS_IsException(d)) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
+        deps_only = JS_ToBool(ctx, d);
         JS_FreeValue(ctx, d);
+        if (deps_only < 0) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
 
         JSValue f = JS_GetPropertyStr(ctx, opts, "filename");
-        if (JS_IsString(f)) filename = JS_ToCStringLen(ctx, &filename_len, f);
+        if (JS_IsException(f)) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
+        if (JS_IsString(f)) {
+            filename = JS_ToCStringLen(ctx, &filename_len, f);
+            if (!filename) {
+                JS_FreeValue(ctx, f);
+                JS_FreeCString(ctx, src);
+                return JS_EXCEPTION;
+            }
+        }
         JS_FreeValue(ctx, f);
     }
 
@@ -173,10 +240,18 @@ static JSValue js_transpile_fast(JSContext *ctx, JSValueConst this_val, int argc
     if (!src) return JS_EXCEPTION;
 
     int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    if (kind < 0) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
         filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+        if (!filename) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
     }
 
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 2,
@@ -194,6 +269,10 @@ static JSValue js_scan_imports(JSContext *ctx, JSValueConst this_val, int argc, 
     if (!src) return JS_EXCEPTION;
 
     int kind = kind_from_opts(ctx, argc > 1 ? argv[1] : JS_UNDEFINED);
+    if (kind < 0) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
     JS_FreeCString(ctx, src);
     return build_result(ctx, r, 0, 1);
@@ -207,6 +286,10 @@ static JSValue js_scan_imports_fast(JSContext *ctx, JSValueConst this_val, int a
     if (!src) return JS_EXCEPTION;
 
     int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    if (kind < 0) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
     JS_FreeCString(ctx, src);
     return build_result(ctx, r, 0, 1);
@@ -232,6 +315,11 @@ static uint8_t *get_bytes(JSContext *ctx, JSValueConst value, size_t *len, JSVal
         JS_FreeValue(ctx, ab);
         return NULL;
     }
+    if (off > *len || view_len > *len - off) {
+        JS_FreeValue(ctx, ab);
+        JS_ThrowRangeError(ctx, "typed array view is outside its buffer");
+        return NULL;
+    }
     *len = view_len;
     *ab_ref = ab;
     return ptr + off;
@@ -243,9 +331,15 @@ static JSValue js_scan_imports_bytes(JSContext *ctx, JSValueConst this_val, int 
     size_t len = 0;
     JSValue ab_ref = JS_UNDEFINED;
     uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
-    if (!src) return JS_ThrowTypeError(ctx, "scanImportsBytes expects ArrayBuffer/TypedArray");
+    if (!src)
+        return JS_HasException(ctx) ? JS_EXCEPTION
+                                    : JS_ThrowTypeError(ctx, "scanImportsBytes expects ArrayBuffer/TypedArray");
 
     int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    if (kind < 0) {
+        JS_FreeValue(ctx, ab_ref);
+        return JS_EXCEPTION;
+    }
     OXCResult *r = cjs_oxc_transpile(src, len, kind, 1, NULL, 0);
     JS_FreeValue(ctx, ab_ref);
     return build_result(ctx, r, 0, 1);
@@ -257,13 +351,23 @@ static JSValue js_transpile_bytes(JSContext *ctx, JSValueConst this_val, int arg
     size_t len = 0;
     JSValue ab_ref = JS_UNDEFINED;
     uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
-    if (!src) return JS_ThrowTypeError(ctx, "transpileBytes expects ArrayBuffer/TypedArray");
+    if (!src)
+        return JS_HasException(ctx) ? JS_EXCEPTION
+                                    : JS_ThrowTypeError(ctx, "transpileBytes expects ArrayBuffer/TypedArray");
 
     int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    if (kind < 0) {
+        JS_FreeValue(ctx, ab_ref);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
         filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+        if (!filename) {
+            JS_FreeValue(ctx, ab_ref);
+            return JS_EXCEPTION;
+        }
     }
 
     OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
@@ -279,13 +383,23 @@ static JSValue js_transpile_shared_bytes(JSContext *ctx, JSValueConst this_val, 
     size_t len = 0;
     JSValue ab_ref = JS_UNDEFINED;
     uint8_t *src = get_bytes(ctx, argv[0], &len, &ab_ref);
-    if (!src) return JS_ThrowTypeError(ctx, "transpileSharedBytes expects ArrayBuffer/TypedArray");
+    if (!src)
+        return JS_HasException(ctx) ? JS_EXCEPTION
+                                    : JS_ThrowTypeError(ctx, "transpileSharedBytes expects ArrayBuffer/TypedArray");
 
     int kind = argc > 1 ? kind_from_int_arg(ctx, argv[1]) : 3;
+    if (kind < 0) {
+        JS_FreeValue(ctx, ab_ref);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
         filename = JS_ToCStringLen(ctx, &filename_len, argv[2]);
+        if (!filename) {
+            JS_FreeValue(ctx, ab_ref);
+            return JS_EXCEPTION;
+        }
     }
 
     OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
