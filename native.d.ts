@@ -9,6 +9,9 @@ declare namespace CModuleExternalOxc {
     /** Source language kind. */
     type Kind = "js" | "jsx" | "ts" | "tsx";
 
+    /** Positional kind: 0=js, 1=jsx, 2=ts, 3=tsx. */
+    type KindCode = 0 | 1 | 2 | 3;
+
     /** Options accepted by transpile() and scanImports(). */
     interface TranspileOpts {
         /** Source language kind. Default "tsx" (superset of all four). */
@@ -17,6 +20,8 @@ declare namespace CModuleExternalOxc {
         depsOnly?: boolean;
         /** Source file path. Used as sourcemap "source" entry and import.meta.use('sourcemap') registration key. */
         filename?: string;
+        /** Explicit CommonJS format from the caller. Default false (ESM). */
+        isCjs?: boolean;
     }
 
     /** Result of a successful transpile / transpileFast / transpileBytes call. */
@@ -41,7 +46,7 @@ declare namespace CModuleExternalOxc {
      * Full transpile with dependency collection and source map.
      *
      * @param source  Source code string.
-     * @param opts    Language kind, depsOnly flag, and filename override.
+     * @param opts    Language kind, depsOnly flag, filename, and resolved CommonJS format.
      * @returns       Transpiled code, dependency list, and optional source map.
      */
     function transpile(source: string, opts?: TranspileOpts & { depsOnly?: false | undefined }): TranspileResult;
@@ -63,20 +68,21 @@ declare namespace CModuleExternalOxc {
      * Skips dependency collection — faster than transpile().
      *
      * @param source    Source code string.
-     * @param kind      Language kind. Default "tsx".
+     * @param kind      Numeric language kind. Default 3 (tsx).
      * @param filename  Optional source file path for sourcemap.
+     * @param isCjs     Resolved CommonJS format. Default false (ESM).
      * @returns         Transpiled code and optional source map.
      */
-    function transpileFast(source: string, kind?: Kind, filename?: string): TranspileResult;
+    function transpileFast(source: string, kind?: KindCode, filename?: string, isCjs?: boolean): TranspileResult;
 
     /**
      * Collect imports with explicit kind (no options object).
      *
      * @param source  Source code string.
-     * @param kind    Language kind. Default "tsx".
+     * @param kind    Numeric language kind. Default 3 (tsx).
      * @returns       Array of import specifier strings.
      */
-    function scanImportsFast(source: string, kind?: Kind): readonly string[];
+    function scanImportsFast(source: string, kind?: KindCode): readonly string[];
 
     /**
      * Transpile from a byte buffer with explicit kind and optional filename.
@@ -84,27 +90,28 @@ declare namespace CModuleExternalOxc {
      * Skips dependency collection.
      *
      * @param bytes    Source code as a buffer.
-     * @param kind     Language kind. Default "tsx".
+     * @param kind     Numeric language kind. Default 3 (tsx).
      * @param filename Optional source file path for sourcemap.
+     * @param isCjs    Resolved CommonJS format. Default false (ESM).
      * @returns        Transpiled code and optional source map.
      */
-    function transpileBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: Kind, filename?: string): TranspileResult;
+    function transpileBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: KindCode, filename?: string, isCjs?: boolean): TranspileResult;
 
     /**
      * Transpile directly into SharedArrayBuffer-backed views for worker IPC.
      * This avoids creating large intermediate JavaScript strings.
      */
-    function transpileSharedBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: Kind, filename?: string): SharedBytesResult;
+    function transpileSharedBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: KindCode, filename?: string, isCjs?: boolean): SharedBytesResult;
 
     /**
      * Collect imports from a byte buffer with explicit kind.
      * Accepts ArrayBuffer, Uint8Array, or Uint8ClampedArray.
      *
      * @param bytes  Source code as a buffer.
-     * @param kind   Language kind. Default "tsx".
+     * @param kind   Numeric language kind. Default 3 (tsx).
      * @returns      Array of import specifier strings.
      */
-    function scanImportsBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: Kind): readonly string[];
+    function scanImportsBytes(bytes: ArrayBuffer | Uint8Array | Uint8ClampedArray, kind?: KindCode): readonly string[];
 
     /** OXC engine version string. */
     const version: string;

@@ -2,11 +2,12 @@
  *
  * Exposes one external native module named "oxc":
  *
- *     oxc.transpile(source, { kind, depsOnly, filename }) -> { code, deps, sourceMap? }
+ *     oxc.transpile(source, { kind, depsOnly, filename, isCjs }) -> { code, deps, sourceMap? }
  *     oxc.scanImports(source, { kind })         -> string[]
- *     oxc.transpileFast(source, kind, filename) -> { code, deps, sourceMap? }
+ *     oxc.transpileFast(source, kind, filename, isCjs?) -> { code, deps, sourceMap? }
  *     oxc.scanImportsFast(source, kind)         -> string[]
- *     oxc.transpileBytes(bytes, kind, filename) -> { code, deps, sourceMap? }
+ *     oxc.transpileBytes(bytes, kind, filename, isCjs?) -> { code, deps, sourceMap? }
+ *     oxc.transpileSharedBytes(bytes, kind, filename, isCjs?) -> { code, sourceMap? }
  *     oxc.scanImportsBytes(bytes, kind)         -> string[]
  *     oxc.version                               -> string
  *
@@ -194,6 +195,7 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
     }
 
     int deps_only = 0;
+    int is_cjs = 0;
     const char *filename = NULL;
     size_t filename_len = 0;
     if (JS_IsObject(opts)) {
@@ -205,6 +207,18 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
         deps_only = JS_ToBool(ctx, d);
         JS_FreeValue(ctx, d);
         if (deps_only < 0) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
+
+        JSValue c = JS_GetPropertyStr(ctx, opts, "isCjs");
+        if (JS_IsException(c)) {
+            JS_FreeCString(ctx, src);
+            return JS_EXCEPTION;
+        }
+        is_cjs = JS_ToBool(ctx, c);
+        JS_FreeValue(ctx, c);
+        if (is_cjs < 0) {
             JS_FreeCString(ctx, src);
             return JS_EXCEPTION;
         }
@@ -226,7 +240,7 @@ static JSValue js_transpile(JSContext *ctx, JSValueConst this_val, int argc, JSV
     }
 
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, deps_only ? 1 : 0,
-                                      (const uint8_t *) filename, filename_len);
+                                      (const uint8_t *) filename, filename_len, is_cjs);
     JS_FreeCString(ctx, src);
     if (filename) JS_FreeCString(ctx, filename);
     return build_result(ctx, r, deps_only ? 0 : 1, 1);
@@ -244,6 +258,11 @@ static JSValue js_transpile_fast(JSContext *ctx, JSValueConst this_val, int argc
         JS_FreeCString(ctx, src);
         return JS_EXCEPTION;
     }
+    int is_cjs = argc > 3 ? JS_ToBool(ctx, argv[3]) : 0;
+    if (is_cjs < 0) {
+        JS_FreeCString(ctx, src);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
@@ -255,7 +274,7 @@ static JSValue js_transpile_fast(JSContext *ctx, JSValueConst this_val, int argc
     }
 
     OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 2,
-                                      (const uint8_t *) filename, filename_len);
+                                      (const uint8_t *) filename, filename_len, is_cjs);
     JS_FreeCString(ctx, src);
     if (filename) JS_FreeCString(ctx, filename);
     return build_result(ctx, r, 1, 0);
@@ -273,7 +292,7 @@ static JSValue js_scan_imports(JSContext *ctx, JSValueConst this_val, int argc, 
         JS_FreeCString(ctx, src);
         return JS_EXCEPTION;
     }
-    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0, 0);
     JS_FreeCString(ctx, src);
     return build_result(ctx, r, 0, 1);
 }
@@ -290,7 +309,7 @@ static JSValue js_scan_imports_fast(JSContext *ctx, JSValueConst this_val, int a
         JS_FreeCString(ctx, src);
         return JS_EXCEPTION;
     }
-    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0);
+    OXCResult *r = cjs_oxc_transpile((const uint8_t *) src, len, kind, 1, NULL, 0, 0);
     JS_FreeCString(ctx, src);
     return build_result(ctx, r, 0, 1);
 }
@@ -340,7 +359,7 @@ static JSValue js_scan_imports_bytes(JSContext *ctx, JSValueConst this_val, int 
         JS_FreeValue(ctx, ab_ref);
         return JS_EXCEPTION;
     }
-    OXCResult *r = cjs_oxc_transpile(src, len, kind, 1, NULL, 0);
+    OXCResult *r = cjs_oxc_transpile(src, len, kind, 1, NULL, 0, 0);
     JS_FreeValue(ctx, ab_ref);
     return build_result(ctx, r, 0, 1);
 }
@@ -360,6 +379,11 @@ static JSValue js_transpile_bytes(JSContext *ctx, JSValueConst this_val, int arg
         JS_FreeValue(ctx, ab_ref);
         return JS_EXCEPTION;
     }
+    int is_cjs = argc > 3 ? JS_ToBool(ctx, argv[3]) : 0;
+    if (is_cjs < 0) {
+        JS_FreeValue(ctx, ab_ref);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
@@ -371,7 +395,7 @@ static JSValue js_transpile_bytes(JSContext *ctx, JSValueConst this_val, int arg
     }
 
     OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
-                                      (const uint8_t *) filename, filename_len);
+                                      (const uint8_t *) filename, filename_len, is_cjs);
     if (filename) JS_FreeCString(ctx, filename);
     JS_FreeValue(ctx, ab_ref);
     return build_result(ctx, r, 1, 0);
@@ -392,6 +416,11 @@ static JSValue js_transpile_shared_bytes(JSContext *ctx, JSValueConst this_val, 
         JS_FreeValue(ctx, ab_ref);
         return JS_EXCEPTION;
     }
+    int is_cjs = argc > 3 ? JS_ToBool(ctx, argv[3]) : 0;
+    if (is_cjs < 0) {
+        JS_FreeValue(ctx, ab_ref);
+        return JS_EXCEPTION;
+    }
     const char *filename = NULL;
     size_t filename_len = 0;
     if (argc > 2 && JS_IsString(argv[2])) {
@@ -403,7 +432,7 @@ static JSValue js_transpile_shared_bytes(JSContext *ctx, JSValueConst this_val, 
     }
 
     OXCResult *r = cjs_oxc_transpile(src, len, kind, 2,
-                                      (const uint8_t *) filename, filename_len);
+                                      (const uint8_t *) filename, filename_len, is_cjs);
     if (filename) JS_FreeCString(ctx, filename);
     JS_FreeValue(ctx, ab_ref);
     if (!r || !r->ok) return build_result(ctx, r, 1, 0);
@@ -430,10 +459,10 @@ fail:
 static void cjs_ext_oxc_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyStr(ctx, ns, "transpile", JS_NewCFunction(ctx, js_transpile, "transpile", 2));
     JS_SetPropertyStr(ctx, ns, "scanImports", JS_NewCFunction(ctx, js_scan_imports, "scanImports", 2));
-    JS_SetPropertyStr(ctx, ns, "transpileFast", JS_NewCFunction(ctx, js_transpile_fast, "transpileFast", 3));
+    JS_SetPropertyStr(ctx, ns, "transpileFast", JS_NewCFunction(ctx, js_transpile_fast, "transpileFast", 4));
     JS_SetPropertyStr(ctx, ns, "scanImportsFast", JS_NewCFunction(ctx, js_scan_imports_fast, "scanImportsFast", 2));
-    JS_SetPropertyStr(ctx, ns, "transpileBytes", JS_NewCFunction(ctx, js_transpile_bytes, "transpileBytes", 3));
-    JS_SetPropertyStr(ctx, ns, "transpileSharedBytes", JS_NewCFunction(ctx, js_transpile_shared_bytes, "transpileSharedBytes", 3));
+    JS_SetPropertyStr(ctx, ns, "transpileBytes", JS_NewCFunction(ctx, js_transpile_bytes, "transpileBytes", 4));
+    JS_SetPropertyStr(ctx, ns, "transpileSharedBytes", JS_NewCFunction(ctx, js_transpile_shared_bytes, "transpileSharedBytes", 4));
     JS_SetPropertyStr(ctx, ns, "scanImportsBytes", JS_NewCFunction(ctx, js_scan_imports_bytes, "scanImportsBytes", 2));
     JS_SetPropertyStr(ctx, ns, "version", JS_NewString(ctx, "cjs-ext-oxc 0.1.0 (oxc)"));
 }

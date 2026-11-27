@@ -33,10 +33,12 @@ typedef struct OXCResult {
  *       2=transpile-only (skip dep collection)
  * filename/filename_len: source file path, used as the sourcemap "source"
  * entry; pass NULL/0 to fall back to a placeholder name.
+ * is_cjs: 1 when the caller's resolved ModuleFormat is CommonJS, otherwise 0.
  * Returns NULL only on allocation failure. */
 OXCResult *cjs_oxc_transpile(const uint8_t *src, size_t src_len,
                               int kind, int mode,
-                              const uint8_t *filename, size_t filename_len);
+                              const uint8_t *filename, size_t filename_len,
+                              int is_cjs);
 
 void cjs_oxc_result_free(OXCResult *r);
 

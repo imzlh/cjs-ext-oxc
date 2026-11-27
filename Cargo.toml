@@ -27,5 +27,14 @@ oxc_ast_visit   = "=0.138.0"  # OXC-API: Visit/walk moved here out of oxc_ast
 oxc_parser      = "=0.138.0"
 oxc_span        = "=0.138.0"
 oxc_codegen     = "=0.138.0"
+oxc_minifier    = "=0.138.0"
 oxc_semantic    = "=0.138.0"
 oxc_transformer = "=0.138.0"
+swc_common = { version = "=28.0.0", features = ["sourcemap"] }
+swc_ecma_ast = "=31.0.0"
+swc_ecma_codegen = "=34.0.0"
+swc_ecma_parser = { version = "=48.0.0", default-features = false }
+swc_ecma_transforms_base = { version = "=52.0.0", features = ["inline-helpers"] }
+swc_ecma_transforms_proposal = "=52.0.0"
+swc_ecma_visit = "=31.0.0"
+swc_sourcemap = "=10.0.4"
